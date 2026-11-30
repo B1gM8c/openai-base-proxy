@@ -1,0 +1,851 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "OpenAI Base Proxy",
+    "version": "0.1.0",
+    "description": "Transparent OpenAI-compatible API proxy. The proxy forwards method, path, query, headers, request body, status, response headers, and response body without validating or restricting OpenAI-specific request fields."
+  },
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "servers": [
+    {
+      "url": "/",
+      "description": "This proxy"
+    }
+  ],
+  "tags": [
+    {
+      "name": "Proxy",
+      "description": "Transparent OpenAI-compatible HTTP proxy surface."
+    },
+    {
+      "name": "WebSocket",
+      "description": "OpenAI /v1 WebSocket Upgrade surface. Payload events are passed through without parsing."
+    },
+    {
+      "name": "Utility",
+      "description": "Local utility endpoints exposed by this proxy."
+    }
+  ],
+  "x-transparent-proxy": true,
+  "security": [
+    {
+      "Authorization": []
+    },
+    {
+      "Authorization": [],
+      "ProxyToken": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "Authorization": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "OpenAI API key",
+        "description": "Forwarded to the upstream API as Authorization: Bearer ..."
+      },
+      "ProxyToken": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-proxy-token",
+        "description": "Optional proxy-side token, required only when PROXY_TOKEN or OPENAI_PROXY_TOKEN is configured."
+      }
+    },
+    "parameters": {
+      "OpenAIPath": {
+        "name": "openai_path",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Represents an OpenAI /v1 path. Runtime forwarding is greedy for all /v1/... subpaths; OpenAPI path templates cannot fully express that greedy matching."
+      }
+    },
+    "requestBodies": {
+      "TransparentOpenAIRequest": {
+        "description": "Any OpenAI request body. The proxy streams it to the upstream API without parsing or validation.",
+        "required": false,
+        "content": {
+          "application/json": {
+            "schema": {}
+          },
+          "multipart/form-data": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "application/sdp": {
+            "schema": {
+              "type": "string"
+            }
+          },
+          "application/octet-stream": {
+            "schema": {
+              "type": "string",
+              "format": "binary"
+            }
+          },
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "TransparentOpenAIResponse": {
+        "description": "The upstream OpenAI-compatible status, headers, and body are streamed back to the client.",
+        "headers": {
+          "x-request-id": {
+            "schema": {
+              "type": "string"
+            },
+            "description": "Upstream request id when returned by OpenAI."
+          },
+          "x-ratelimit-limit-requests": {
+            "schema": {
+              "type": "string"
+            },
+            "description": "Upstream rate-limit header when returned by OpenAI."
+          },
+          "x-ratelimit-remaining-requests": {
+            "schema": {
+              "type": "string"
+            },
+            "description": "Upstream rate-limit header when returned by OpenAI."
+          },
+          "retry-after": {
+            "schema": {
+              "type": "string"
+            },
+            "description": "Upstream retry hint when returned by OpenAI."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {}
+          },
+          "text/event-stream": {
+            "schema": {
+              "type": "string"
+            }
+          },
+          "application/octet-stream": {
+            "schema": {
+              "type": "string",
+              "format": "binary"
+            }
+          },
+          "audio/mpeg": {
+            "schema": {
+              "type": "string",
+              "format": "binary"
+            }
+          },
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ProxyError": {
+        "description": "Proxy-local error returned before the request reaches the upstream API.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "const": "proxy_error"
+                    },
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "code",
+                    "message"
+                  ]
+                }
+              },
+              "required": [
+                "error"
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/__healthz": {
+      "get": {
+        "tags": [
+          "Utility"
+        ],
+        "summary": "Health check",
+        "operationId": "healthz",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Proxy is running.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string",
+                  "example": "ok\n"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/docs": {
+      "get": {
+        "tags": [
+          "Utility"
+        ],
+        "summary": "Scalar API reference UI",
+        "operationId": "scalarDocs",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "HTML page that renders /openapi.json with Scalar.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/scalar": {
+      "get": {
+        "tags": [
+          "Utility"
+        ],
+        "summary": "Scalar API reference UI alias",
+        "operationId": "scalarDocsAlias",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Alias of /docs.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "tags": [
+          "Utility"
+        ],
+        "summary": "OpenAPI document",
+        "operationId": "openapiJson",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1 description for the proxy.",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/{openai_path}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/OpenAIPath"
+        }
+      ],
+      "get": {
+        "tags": [
+          "Proxy"
+        ],
+        "summary": "Transparent OpenAI GET proxy",
+        "operationId": "proxyGet",
+        "description": "Forwards any GET request under /v1/... to the configured OpenAI-compatible upstream. Query parameters and end-to-end headers are preserved.",
+        "x-transparent-proxy": true,
+        "responses": {
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Proxy"
+        ],
+        "summary": "Transparent OpenAI POST proxy",
+        "operationId": "proxyPost",
+        "description": "Forwards any POST request under /v1/... to the configured OpenAI-compatible upstream. JSON, multipart, SDP, text, binary, and streaming bodies are passed through without schema validation.",
+        "x-transparent-proxy": true,
+        "requestBody": {
+          "$ref": "#/components/requestBodies/TransparentOpenAIRequest"
+        },
+        "responses": {
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Proxy"
+        ],
+        "summary": "Transparent OpenAI PUT proxy",
+        "operationId": "proxyPut",
+        "description": "Forwards any PUT request under /v1/... to the configured OpenAI-compatible upstream.",
+        "x-transparent-proxy": true,
+        "requestBody": {
+          "$ref": "#/components/requestBodies/TransparentOpenAIRequest"
+        },
+        "responses": {
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "Proxy"
+        ],
+        "summary": "Transparent OpenAI PATCH proxy",
+        "operationId": "proxyPatch",
+        "description": "Forwards any PATCH request under /v1/... to the configured OpenAI-compatible upstream.",
+        "x-transparent-proxy": true,
+        "requestBody": {
+          "$ref": "#/components/requestBodies/TransparentOpenAIRequest"
+        },
+        "responses": {
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Proxy"
+        ],
+        "summary": "Transparent OpenAI DELETE proxy",
+        "operationId": "proxyDelete",
+        "description": "Forwards any DELETE request under /v1/... to the configured OpenAI-compatible upstream.",
+        "x-transparent-proxy": true,
+        "responses": {
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      }
+    },
+    "/v1/realtime": {
+      "get": {
+        "tags": [
+          "WebSocket"
+        ],
+        "summary": "Realtime WebSocket Upgrade",
+        "operationId": "realtimeWebSocket",
+        "description": "Upgrade to a Realtime WebSocket session, for example /v1/realtime?model=... or /v1/realtime?call_id=.... WebSocket frames are forwarded without parsing or validation.",
+        "x-websocket": true,
+        "x-transparent-proxy": true,
+        "responses": {
+          "101": {
+            "description": "WebSocket upgrade accepted by the upstream API."
+          },
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      }
+    },
+    "/v1/realtime/translations": {
+      "get": {
+        "tags": [
+          "WebSocket"
+        ],
+        "summary": "Realtime translation WebSocket Upgrade",
+        "operationId": "realtimeTranslationWebSocket",
+        "description": "Upgrade to a Realtime translation WebSocket session, for example /v1/realtime/translations?model=gpt-realtime-translate. WebSocket frames are forwarded without parsing or validation.",
+        "x-websocket": true,
+        "x-transparent-proxy": true,
+        "responses": {
+          "101": {
+            "description": "WebSocket upgrade accepted by the upstream API."
+          },
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      }
+    },
+    "/v1/responses": {
+      "get": {
+        "tags": [
+          "WebSocket"
+        ],
+        "summary": "Responses WebSocket Upgrade",
+        "operationId": "responsesWebSocket",
+        "description": "Upgrade to Responses WebSocket mode. WebSocket frames are forwarded without parsing or validation.",
+        "x-websocket": true,
+        "x-transparent-proxy": true,
+        "responses": {
+          "101": {
+            "description": "WebSocket upgrade accepted by the upstream API."
+          },
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Proxy"
+        ],
+        "summary": "Create a response through the transparent HTTP proxy",
+        "operationId": "responsesPost",
+        "description": "Representative HTTP proxy endpoint. All OpenAI request fields are accepted and forwarded without local schema validation.",
+        "x-transparent-proxy": true,
+        "requestBody": {
+          "$ref": "#/components/requestBodies/TransparentOpenAIRequest"
+        },
+        "responses": {
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "tags": [
+          "Proxy"
+        ],
+        "summary": "List models visible to the caller",
+        "operationId": "listModels",
+        "x-transparent-proxy": true,
+        "description": "The upstream evaluates the API key and any project or organization headers.",
+        "responses": {
+          "200": {
+            "description": "Upstream response.",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      }
+    },
+    "/v1/images/generations": {
+      "post": {
+        "tags": [
+          "Proxy"
+        ],
+        "summary": "Generate images",
+        "operationId": "generateImages",
+        "x-transparent-proxy": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {},
+              "example": {
+                "model": "gpt-image-2.6-flare",
+                "prompt": "A watercolor fox",
+                "output_format": "png"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Upstream response.",
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      }
+    },
+    "/v1/images/edits": {
+      "post": {
+        "tags": [
+          "Proxy"
+        ],
+        "summary": "Edit images",
+        "operationId": "editImages",
+        "x-transparent-proxy": true,
+        "description": "Upload image files as multipart data, or send JSON with image references.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "properties": {
+                  "model": {
+                    "type": "string",
+                    "examples": [
+                      "gpt-image-2.6-flare"
+                    ]
+                  },
+                  "image": {
+                    "type": "string",
+                    "format": "binary"
+                  },
+                  "prompt": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "application/json": {
+              "schema": {},
+              "example": {
+                "model": "gpt-image-2.6-flare",
+                "images": [
+                  {
+                    "file_id": "file-example"
+                  }
+                ],
+                "prompt": "Change the background to blue"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Upstream response.",
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      }
+    },
+    "/v1/audio/transcriptions": {
+      "post": {
+        "tags": [
+          "Proxy"
+        ],
+        "summary": "Transcribe uploaded audio",
+        "operationId": "transcribeAudio",
+        "x-transparent-proxy": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "properties": {
+                  "model": {
+                    "type": "string",
+                    "examples": [
+                      "gpt-transcribe"
+                    ]
+                  },
+                  "file": {
+                    "type": "string",
+                    "format": "binary"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Upstream response.",
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      }
+    },
+    "/v1/audio/speech": {
+      "post": {
+        "tags": [
+          "Proxy"
+        ],
+        "summary": "Generate speech",
+        "operationId": "generateSpeech",
+        "x-transparent-proxy": true,
+        "description": "The upstream selects the audio format or event stream from the request. OpenAI has scheduled the existing Speech API models to shut down on 2027-01-06.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Upstream response.",
+            "content": {
+              "audio/mpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "audio/wav": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      }
+    },
+    "/v1/audio/translations": {
+      "post": {
+        "tags": [
+          "Proxy"
+        ],
+        "summary": "Translate uploaded audio",
+        "operationId": "translateAudio",
+        "x-transparent-proxy": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "properties": {
+                  "model": {
+                    "type": "string",
+                    "examples": [
+                      "whisper-1"
+                    ]
+                  },
+                  "file": {
+                    "type": "string",
+                    "format": "binary"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Upstream response.",
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        },
+        "deprecated": true,
+        "description": "OpenAI has scheduled this endpoint to shut down on 2027-02-26."
+      }
+    },
+    "/v1/decisions": {
+      "post": {
+        "tags": [
+          "Proxy"
+        ],
+        "summary": "Run classification or scoring questions",
+        "operationId": "createDecision",
+        "x-transparent-proxy": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Upstream response.",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      }
+    },
+    "/v1/live/sessions": {
+      "post": {
+        "tags": [
+          "Proxy"
+        ],
+        "summary": "Create a Live session",
+        "operationId": "createLiveSession",
+        "x-transparent-proxy": true,
+        "description": "For WebRTC, send the SDP offer inside the JSON transport object. The upstream returns the answer. Media flows between the peers.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          }
+        },
+        "responses": {
+          "2XX": {
+            "description": "Upstream response.",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "WebSocket"
+        ],
+        "summary": "Start a Live session over WebSocket",
+        "operationId": "startLiveWebSocket",
+        "description": "Send session.start with the model in the first client message.",
+        "x-websocket": true,
+        "x-transparent-proxy": true,
+        "responses": {
+          "101": {
+            "description": "WebSocket upgrade accepted by the upstream API."
+          },
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      }
+    },
+    "/v1/live/sessions/{session_id}/attach": {
+      "get": {
+        "tags": [
+          "WebSocket"
+        ],
+        "summary": "Attach to a Live session over WebSocket",
+        "operationId": "attachLiveWebSocket",
+        "description": "Connect using the project credentials that created or accepted the session. The attached socket receives events from the running session.",
+        "x-websocket": true,
+        "x-transparent-proxy": true,
+        "responses": {
+          "101": {
+            "description": "WebSocket upgrade accepted by the upstream API."
+          },
+          "default": {
+            "$ref": "#/components/responses/TransparentOpenAIResponse"
+          }
+        }
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ]
+    }
+  },
+  "externalDocs": {
+    "description": "OpenAI API reference",
+    "url": "https://developers.openai.com/api/reference/overview"
+  }
+}

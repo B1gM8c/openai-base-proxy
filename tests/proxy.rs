@@ -1,3 +1,10 @@
+#[path = "proxy/audio.rs"]
+mod audio;
+#[path = "proxy/images.rs"]
+mod images;
+#[path = "proxy/models.rs"]
+mod models;
+
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -69,6 +76,31 @@ async fn build_upstream_websocket_url_preserves_path_query_and_converts_scheme()
     let local_url = build_upstream_websocket_url(&local_config, &local_uri).unwrap();
 
     assert_eq!(local_url, "ws://127.0.0.1:40123/openai/v1/responses");
+}
+
+#[test]
+fn sdk_style_base_url_preserves_one_api_version_for_http_and_websockets() {
+    let config = ProxyConfig::new("https://upstream.example.com/openai/v1/").unwrap();
+    for (path, expected) in [
+        ("/v1/images/edits", "/openai/v1/images/edits"),
+        ("/v1?after=a%2Fb", "/openai/v1?after=a%2Fb"),
+        ("/v1/", "/openai/v1/"),
+        ("/v10/models", "/openai/v1/v10/models"),
+    ] {
+        assert_eq!(
+            build_upstream_url(&config, &path.parse().unwrap()).unwrap(),
+            format!("https://upstream.example.com{expected}")
+        );
+    }
+    assert_eq!(
+        build_upstream_websocket_url(&config, &"/v1/live/sessions".parse().unwrap()).unwrap(),
+        "wss://upstream.example.com/openai/v1/live/sessions"
+    );
+    let config = ProxyConfig::new("https://v1").unwrap();
+    assert_eq!(
+        build_upstream_url(&config, &"/v1/models".parse().unwrap()).unwrap(),
+        "https://v1/v1/models"
+    );
 }
 
 #[tokio::test]
@@ -158,15 +190,40 @@ async fn openapi_json_documents_the_transparent_proxy_surface() {
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    let spec = std::str::from_utf8(&body).unwrap();
-    assert!(spec.contains(r#""openapi":"3.1.0""#));
-    assert!(spec.contains(r#""/v1/{openai_path}""#));
-    assert!(spec.contains(r#""/v1/realtime""#));
-    assert!(spec.contains(r#""/v1/realtime/translations""#));
-    assert!(spec.contains(r#""/v1/responses""#));
-    assert!(spec.contains(r#""x-transparent-proxy":true"#));
-    assert!(spec.contains(r#""Authorization""#));
-    assert!(spec.contains(r#""x-proxy-token""#));
+    let spec: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(spec["openapi"], "3.1.0");
+    assert_eq!(spec["x-transparent-proxy"], true);
+    assert_eq!(
+        spec["components"]["securitySchemes"]["Authorization"]["scheme"],
+        "bearer"
+    );
+    assert_eq!(
+        spec["components"]["securitySchemes"]["ProxyToken"]["name"],
+        "x-proxy-token"
+    );
+    let paths = &spec["paths"];
+    for path in [
+        "/v1/realtime",
+        "/v1/realtime/translations",
+        "/v1/responses",
+        "/v1/live/sessions",
+        "/v1/live/sessions/{session_id}/attach",
+    ] {
+        assert_eq!(paths[path]["get"]["x-websocket"], true, "{path}");
+    }
+    for (path, method) in [
+        ("/v1/{openai_path}", "post"),
+        ("/v1/models", "get"),
+        ("/v1/images/generations", "post"),
+        ("/v1/images/edits", "post"),
+        ("/v1/audio/transcriptions", "post"),
+        ("/v1/audio/speech", "post"),
+        ("/v1/audio/translations", "post"),
+        ("/v1/live/sessions", "post"),
+        ("/v1/decisions", "post"),
+    ] {
+        assert_eq!(paths[path][method]["x-transparent-proxy"], true, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -689,31 +746,35 @@ async fn websocket_upstream_handshake_errors_preserve_status_headers_and_body() 
 }
 
 #[tokio::test]
-async fn realtime_sideband_websocket_preserves_call_id_query() {
+async fn sideband_websockets_preserve_session_identifier_and_credentials() {
     let (captured_tx, mut captured_rx) = mpsc::channel(1);
     let upstream_url = spawn_websocket_upstream(captured_tx).await;
     let proxy_url = spawn_server(app(
         AppState::new(ProxyConfig::new(upstream_url).unwrap()).unwrap()
     ))
     .await;
-    let ws_url = proxy_url.replacen("http://", "ws://", 1) + "/v1/realtime?call_id=rtc_123";
-
-    let mut request = ws_url.into_client_request().unwrap();
-    request
-        .headers_mut()
-        .insert(header::AUTHORIZATION, "Bearer sk-live".parse().unwrap());
-    let (mut client_ws, _) = connect_async(request).await.unwrap();
-
-    assert_eq!(
-        client_ws.next().await.unwrap().unwrap(),
-        TungsteniteMessage::Text("upstream-ready".into())
-    );
-
-    let captured = captured_rx.recv().await.unwrap();
-    assert_eq!(
-        captured.uri.path_and_query().unwrap().as_str(),
-        "/v1/realtime?call_id=rtc_123"
-    );
+    let base = proxy_url.replacen("http://", "ws://", 1);
+    for path in [
+        "/v1/realtime?call_id=rtc_123",
+        "/v1/live/sessions/live_123/attach",
+    ] {
+        let mut request = format!("{base}{path}").into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert(header::AUTHORIZATION, "Bearer project-key".parse().unwrap());
+        let (mut client_ws, _) = connect_async(request).await.unwrap();
+        // An attached session can deliver events before the client sends its first frame.
+        assert_eq!(
+            client_ws.next().await.unwrap().unwrap(),
+            TungsteniteMessage::Text("upstream-ready".into())
+        );
+        let captured = captured_rx.recv().await.unwrap();
+        assert_eq!(captured.uri.path_and_query().unwrap().as_str(), path);
+        assert_eq!(
+            captured.headers[header::AUTHORIZATION],
+            "Bearer project-key"
+        );
+    }
 }
 
 #[tokio::test]

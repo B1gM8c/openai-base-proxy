@@ -71,7 +71,7 @@ flowchart LR
 ### HTTP データフロー
 
 1. クライアントは `/v1/responses` のような OpenAI 互換パスでこのプロキシを呼び出します。
-2. プロキシは `UPSTREAM_BASE_URL + path_and_query` から上流 URL を構築します。
+2. プロキシはリクエストのパスとクエリを上流のベース URL に連結します。連結部分で `/v1` が重なる場合は一つにまとめます。
 3. hop-by-hop headers、`Host`、`Content-Length`、`x-proxy-token` を削除します。
 4. `reqwest::Body::wrap_stream` を使ってリクエストボディを上流へストリーミングします。
 5. 上流レスポンスのステータス、headers、body stream をクライアントへ返します。
@@ -91,26 +91,31 @@ flowchart LR
 
 ## 対応する OpenAI API 範囲
 
-HTTP 転送はパスと body に対して透明なので、このプロキシは `/v1/...` 配下の現在および将来の OpenAI 互換 REST エンドポイントに対応することを意図しています。
+プロキシは `/v1` リクエストのパス、クエリ、本文を設定済みの上流に転送します。プロジェクトで利用できるモデルは、アプリと同じ API キーとプロジェクトヘッダーで、プロキシ経由の `GET /v1/models` を呼び出して確認してください。以下は転送できるリクエストの一覧です。利用権限、オプション、提供終了日は上流によって決まります。 [OpenAI models](https://developers.openai.com/api/docs/models)
 
 | 領域 | 状態 | 備考 |
 | --- | --- | --- |
-| Responses API | 対応 | HTTP と SSE streaming を転送します。`/v1/responses` の Responses WebSocket mode に対応します。 |
+| Responses API | 対応 | `/v1/responses` で HTTP、SSE、WebSocket に対応します。`gpt-6.2-sol` と `gpt-6.2-astra` のツール呼び出しには Responses API を使用します。 [OpenAI changelog](https://developers.openai.com/api/docs/changelog) |
+| Agents (beta) | 対応 | `/v1/agents/sessions` への要求と必須の `OpenAI-Beta: agents=v1` ヘッダーを転送します。 [Agents API](https://developers.openai.com/api/docs/guides/agents-api/quickstart) |
+| Decisions | 対応 | `POST /v1/decisions` で構造化された質問を `gpt-6-luna` に送信できます。 [Decisions API](https://developers.openai.com/api/docs/guides/decisions) |
 | Chat Completions | 対応 | HTTP と streaming responses を透過的に転送します。 |
 | Embeddings | 対応 | JSON リクエストとレスポンスを転送します。 |
-| Images | 対応 | JSON、multipart、streaming events、バイナリ風 payload を汎用 HTTP 経路で転送します。 |
-| Audio | 対応 | Speech、transcription、translation、multipart uploads、SSE、バイナリ音声レスポンスをストリーミング HTTP 転送で扱います。 |
+| Images | 対応 | `POST /v1/images/generations` は JSON を受け取り、`POST /v1/images/edits` は multipart ファイルまたは JSON での画像参照を受け取ります。両方とも GPT-Image-2.6 Sunburst と Flare の出力形式や複雑度などの設定を転送します。 [Image API](https://developers.openai.com/api/docs/guides/image-generation) |
+| Audio | 対応 | `POST /v1/audio/transcriptions` に multipart で録音を送ると `gpt-transcribe` が文字起こしします。Speech API のバイナリ音声やストリーミング応答も転送します。 |
 | Files | 対応 | アップロードとファイル内容ダウンロードを転送します。バイナリおよび range-style レスポンスを含みます。 |
 | Uploads | 対応 | multipart upload parts を boundary や重複フィールドを書き換えずに転送します。 |
 | Batches | 対応 | Batch 作成と出力ファイルダウンロードを転送します。 |
-| Fine-tuning | 対応 | HTTP エンドポイントを転送します。 |
+| Fine-tuning | 対応 | ジョブを作成できる組織は限られています。OpenAI はセルフサービスでの新規ジョブ作成を 2026-12-15 に終了する予定です。 [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning) |
 | Moderations | 対応 | HTTP エンドポイントを転送します。 |
-| Models | 対応 | list/retrieve/delete リクエストを転送します。 |
+| Models | 対応 | モデル一覧と個別モデルの応答は、提供終了日を示す任意項目 `shutdown_date` を含めて転送されます。 [API](https://developers.openai.com/api/reference/resources/models/methods/list) |
+| GPT-Live | 対応 | `/v1/live/sessions` に WebSocket で接続し、最初の `session.start` イベントで `gpt-live-1.1` を指定します。WebRTC では同じパスへの HTTP POST で SDP を交換します。バックエンドは `/v1/live/sessions/{session_id}/attach` に WebSocket で接続できます。 [GPT-Live](https://developers.openai.com/api/docs/guides/live) |
 | Realtime WebSocket | 対応 | `/v1/realtime?model=...` と `/v1/realtime?call_id=...`。 |
 | Realtime translation WebSocket | 対応 | `/v1/realtime/translations?model=...`。 |
 | Realtime WebRTC setup | 対応 | HTTP SDP/session 作成エンドポイントを転送します。WebRTC メディア自体はプロキシしません。 |
 | Realtime SIP control plane | HTTP/WS 転送で対応 | SIP media と SIP/TLS trunking はプロキシしません。 |
 | Webhooks | プロキシの責務外 | OpenAI があなたのアプリケーションを呼び出します。このサービスは webhooks を受信または検証しません。 |
+
+OpenAI は現行の Speech API モデルを 2027-01-06 に終了する予定です。音声出力には Realtime API の `gpt-realtime-2.1-mini` への移行が案内されています。ファイル翻訳用の `/v1/audio/translations` は 2027-02-26 に終了予定です。 [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations)
 
 ## API ドキュメント
 
@@ -135,10 +140,15 @@ OpenAPI ドキュメントは、プロキシの表面と文書化された転送
 
 `UPSTREAM_BASE_URL` は HTTPS である必要があります。ただし、テストとローカル開発では loopback HTTP が許可されます。
 
+上流には `https://api.openai.com` のようなオリジン、または末尾が `/v1` の SDK 形式の URL を指定できます。たとえば `https://gateway.example/openai/v1` の場合、`/v1/models` は `/openai/v1/models` に転送されます。WebSocket にも同じ規則が適用されます。
+
 ## ローカル実行
 
 ```bash
-cp .env.example .env
+cp -n .env.example .env
+set -a
+. ./.env
+set +a
 cargo run
 ```
 
@@ -185,6 +195,32 @@ Authorization: Bearer <your OpenAI API key>
 
 ```text
 x-proxy-token: <proxy token>
+```
+
+プロキシトークンを有効にした場合、ブラウザの WebSocket はアプリのバックエンド経由で接続し、バックエンドで `x-proxy-token` ヘッダーを付与します。
+
+## 画像生成と録音の文字起こし
+
+GPT-Image-2.6 Flare で PNG を生成します。画像は JSON 内の base64 として返るため、ここでは Python 3 で復号して保存します。
+
+```bash
+curl --fail -sS http://127.0.0.1:3000/v1/images/generations \
+  -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-image-2.6-flare","prompt":"A watercolor fox","output_format":"png"}' | python3 -c '
+import base64, json, sys
+from pathlib import Path
+image = json.load(sys.stdin)["data"][0]["b64_json"]
+Path("fox.png").write_bytes(base64.b64decode(image))
+'
+```
+
+`recording.wav` を手元の録音ファイルに置き換えてください。プロキシにトークンを設定した場合は、どちらの例にも `x-proxy-token` ヘッダーを追加してください。
+
+```bash
+curl --fail-with-body -sS http://127.0.0.1:3000/v1/audio/transcriptions \
+  -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -F model=gpt-transcribe -F file=@recording.wav
 ```
 
 ## WebSocket の例
