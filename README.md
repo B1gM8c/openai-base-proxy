@@ -71,7 +71,7 @@ flowchart LR
 ### HTTP Data Flow
 
 1. The client calls this proxy with an OpenAI-compatible path such as `/v1/responses`.
-2. The proxy builds the upstream URL from `UPSTREAM_BASE_URL + path_and_query`.
+2. The proxy appends the request path and query to the upstream base, using one `/v1` when both include that segment at the join.
 3. Hop-by-hop headers, `Host`, `Content-Length`, and `x-proxy-token` are removed.
 4. The request body is streamed to upstream using `reqwest::Body::wrap_stream`.
 5. The upstream response status, headers, and body stream are returned to the client.
@@ -91,26 +91,31 @@ Unsupported WebSocket paths are left for the upstream API to accept or reject, a
 
 ## Supported OpenAI API Surface
 
-Because HTTP forwarding is path- and body-transparent, the proxy is intended to support current and future OpenAI-compatible REST endpoints under `/v1/...`.
+For requests under `/v1`, the proxy forwards the path, query and body to the configured upstream. To see which models your project can use, call `GET /v1/models` through the proxy with the same API key and project headers as your application. The table describes transport compatibility. Model access, supported options and retirement dates depend on the upstream. [OpenAI models](https://developers.openai.com/api/docs/models)
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| Responses API | Supported | HTTP and SSE streaming are forwarded. Responses WebSocket mode is supported on `/v1/responses`. |
+| Responses API | Supported | HTTP, SSE and WebSocket at `/v1/responses`. Use Responses for tool calls with `gpt-6.2-sol` or `gpt-6.2-astra`. [OpenAI changelog](https://developers.openai.com/api/docs/changelog) |
+| Agents (beta) | Supported | Forward `/v1/agents/sessions` and the required `OpenAI-Beta: agents=v1` header. [Agents API](https://developers.openai.com/api/docs/guides/agents-api/quickstart) |
+| Decisions | Supported | `POST /v1/decisions` accepts structured questions for `gpt-6-luna`. [Decisions API](https://developers.openai.com/api/docs/guides/decisions) |
 | Chat Completions | Supported | HTTP and streaming responses are forwarded transparently. |
 | Embeddings | Supported | JSON request and response forwarding. |
-| Images | Supported | JSON, multipart, streaming events, and binary-like payloads are forwarded by the generic HTTP path. |
-| Audio | Supported | Speech, transcription, translation, multipart uploads, SSE, and binary audio responses are handled by streaming HTTP forwarding. |
+| Images | Supported | `POST /v1/images/generations` accepts JSON. `POST /v1/images/edits` accepts multipart uploads or JSON references. Both forward GPT-Image-2.6 Sunburst and Flare requests, including output format and complexity. [Image API](https://developers.openai.com/api/docs/guides/image-generation) |
+| Audio | Supported | `POST /v1/audio/transcriptions` accepts multipart recordings for `gpt-transcribe`. The proxy also forwards binary or streaming Speech API responses. |
 | Files | Supported | Uploads and file content downloads are forwarded, including binary and range-style responses. |
 | Uploads | Supported | Multipart upload parts are forwarded without rewriting boundaries or repeated fields. |
 | Batches | Supported | Batch creation and output file download are forwarded. |
-| Fine-tuning | Supported | HTTP endpoints are forwarded. |
+| Fine-tuning | Supported | Job creation is restricted. OpenAI will end self-serve job creation on 2026-12-15. [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning) |
 | Moderations | Supported | HTTP endpoints are forwarded. |
-| Models | Supported | List/retrieve/delete requests are forwarded. |
+| Models | Supported | Model lists and individual model records include upstream fields such as the optional `shutdown_date`. [API](https://developers.openai.com/api/reference/resources/models/methods/list) |
+| GPT-Live | Supported | Open a WebSocket at `/v1/live/sessions` and select `gpt-live-1.1` in the initial `session.start` event. WebRTC clients exchange SDP via HTTP POST on the same path. A backend can attach over WebSocket at `/v1/live/sessions/{session_id}/attach`. [GPT-Live](https://developers.openai.com/api/docs/guides/live) |
 | Realtime WebSocket | Supported | `/v1/realtime?model=...` and `/v1/realtime?call_id=...`. |
 | Realtime translation WebSocket | Supported | `/v1/realtime/translations?model=...`. |
 | Realtime WebRTC setup | Supported | HTTP SDP/session creation endpoints are forwarded. WebRTC media itself is not proxied. |
 | Realtime SIP control plane | Supported through HTTP/WS forwarding | SIP media and SIP/TLS trunking are not proxied. |
 | Webhooks | Not a proxy responsibility | OpenAI calls your application. This service does not receive or verify webhooks. |
+
+OpenAI has scheduled the existing Speech API models to shut down on 2027-01-06. For speech output, migrate to the Realtime API with `gpt-realtime-2.1-mini`. File translation at `/v1/audio/translations` is scheduled to shut down on 2027-02-26. [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations)
 
 ## API Documentation
 
@@ -135,10 +140,15 @@ The OpenAPI document describes the proxy surface and documented transport behavi
 
 `UPSTREAM_BASE_URL` must use HTTPS, except loopback HTTP is allowed for tests and local development.
 
+Use an upstream origin (e.g. `https://api.openai.com`) or an SDK-style base ending in `/v1`. For example, `https://gateway.example/openai/v1` forwards `/v1/models` to `/openai/v1/models`. This also applies to WebSocket connections.
+
 ## Running Locally
 
 ```bash
-cp .env.example .env
+cp -n .env.example .env
+set -a
+. ./.env
+set +a
 cargo run
 ```
 
@@ -185,6 +195,32 @@ If `PROXY_TOKEN` is configured, clients also need:
 
 ```text
 x-proxy-token: <proxy token>
+```
+
+Browser WebSocket clients using a protected proxy need an application backend to supply the `x-proxy-token` header.
+
+## Image generation and audio transcription
+
+Generate a PNG with GPT-Image-2.6 Flare. The API returns base64 in JSON. This example uses Python 3 to save the image.
+
+```bash
+curl --fail -sS http://127.0.0.1:3000/v1/images/generations \
+  -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-image-2.6-flare","prompt":"A watercolor fox","output_format":"png"}' | python3 -c '
+import base64, json, sys
+from pathlib import Path
+image = json.load(sys.stdin)["data"][0]["b64_json"]
+Path("fox.png").write_bytes(base64.b64decode(image))
+'
+```
+
+Transcribe a local recording. Replace `recording.wav` with your audio file. In both examples, add the `x-proxy-token` header if your proxy requires it.
+
+```bash
+curl --fail-with-body -sS http://127.0.0.1:3000/v1/audio/transcriptions \
+  -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -F model=gpt-transcribe -F file=@recording.wav
 ```
 
 ## WebSocket Examples

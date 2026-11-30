@@ -71,7 +71,7 @@ flowchart LR
 ### Flujo de Datos HTTP
 
 1. El cliente llama a este proxy con una ruta compatible con OpenAI, como `/v1/responses`.
-2. El proxy construye la URL upstream con `UPSTREAM_BASE_URL + path_and_query`.
+2. El proxy añade la ruta y los parámetros de consulta a la URL base del servidor. Si ambos comparten el segmento `/v1` en el punto de unión, lo incluye una sola vez.
 3. Se eliminan hop-by-hop headers, `Host`, `Content-Length` y `x-proxy-token`.
 4. El cuerpo de la solicitud se envía al upstream como stream usando `reqwest::Body::wrap_stream`.
 5. El estado, los headers y el stream del cuerpo de la respuesta upstream se devuelven al cliente.
@@ -91,26 +91,31 @@ Las rutas WebSocket no soportadas se dejan para que el API upstream las acepte o
 
 ## Superficie de API OpenAI Soportada
 
-Como el reenvío HTTP es transparente en ruta y cuerpo, el proxy está pensado para soportar endpoints REST compatibles con OpenAI actuales y futuros bajo `/v1/...`.
+El proxy envía la ruta, los parámetros de consulta y el cuerpo de las solicitudes de `/v1` al servidor configurado. Para consultar los modelos disponibles para tu proyecto, llama a `GET /v1/models` a través del proxy con la misma clave y las mismas cabeceras de proyecto que usa tu aplicación. La tabla describe el transporte. El acceso, los parámetros admitidos y las fechas de retirada dependen del proveedor. [OpenAI models](https://developers.openai.com/api/docs/models)
 
 | Área | Estado | Notas |
 | --- | --- | --- |
-| Responses API | Soportado | HTTP y SSE streaming se reenvían. Responses WebSocket mode está soportado en `/v1/responses`. |
+| Responses API | Soportado | HTTP, SSE y WebSocket en `/v1/responses`. Para llamar a herramientas con `gpt-6.2-sol` o `gpt-6.2-astra`, usa la API Responses. [OpenAI changelog](https://developers.openai.com/api/docs/changelog) |
+| Agents (beta) | Soportado | Se reenvían las solicitudes a `/v1/agents/sessions` y la cabecera obligatoria `OpenAI-Beta: agents=v1`. [Agents API](https://developers.openai.com/api/docs/guides/agents-api/quickstart) |
+| Decisions | Soportado | `POST /v1/decisions` acepta preguntas estructuradas para `gpt-6-luna`. [Decisions API](https://developers.openai.com/api/docs/guides/decisions) |
 | Chat Completions | Soportado | HTTP y streaming responses se reenvían de forma transparente. |
 | Embeddings | Soportado | Reenvío de solicitudes y respuestas JSON. |
-| Images | Soportado | JSON, multipart, streaming events y payloads similares a binarios se reenvían por la ruta HTTP genérica. |
-| Audio | Soportado | Speech, transcription, translation, multipart uploads, SSE y respuestas de audio binario se manejan mediante reenvío HTTP en streaming. |
+| Images | Soportado | `POST /v1/images/generations` recibe JSON. `POST /v1/images/edits` recibe archivos multipart o referencias en JSON. Ambas rutas reenvían las opciones de GPT-Image-2.6 Sunburst y Flare, como el formato de salida y la complejidad. [Image API](https://developers.openai.com/api/docs/guides/image-generation) |
+| Audio | Soportado | `POST /v1/audio/transcriptions` acepta grabaciones multipart para transcribirlas con `gpt-transcribe`. El proxy también reenvía audio binario o respuestas en streaming de la API Speech. |
 | Files | Soportado | Se reenvían cargas y descargas de contenido de archivos, incluyendo respuestas binarias y de estilo range. |
 | Uploads | Soportado | Las partes de multipart upload se reenvían sin reescribir boundaries ni campos repetidos. |
 | Batches | Soportado | Se reenvían la creación de batches y la descarga de archivos de salida. |
-| Fine-tuning | Soportado | Los endpoints HTTP se reenvían. |
+| Fine-tuning | Soportado | La creación de trabajos está restringida. OpenAI prevé retirar la creación de trabajos de autoservicio el 2026-12-15. [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning) |
 | Moderations | Soportado | Los endpoints HTTP se reenvían. |
-| Models | Soportado | Se reenvían solicitudes list/retrieve/delete. |
+| Models | Soportado | El listado y la consulta de un modelo devuelven los campos del proveedor, como la fecha de retirada opcional `shutdown_date`. [API](https://developers.openai.com/api/reference/resources/models/methods/list) |
+| GPT-Live | Soportado | Abre un WebSocket en `/v1/live/sessions` y selecciona `gpt-live-1.1` en el primer evento `session.start`. Los clientes WebRTC intercambian SDP mediante HTTP POST en la misma ruta. El servidor de la aplicación puede conectarse por WebSocket a `/v1/live/sessions/{session_id}/attach`. [GPT-Live](https://developers.openai.com/api/docs/guides/live) |
 | Realtime WebSocket | Soportado | `/v1/realtime?model=...` y `/v1/realtime?call_id=...`. |
 | Realtime translation WebSocket | Soportado | `/v1/realtime/translations?model=...`. |
 | Realtime WebRTC setup | Soportado | Se reenvían endpoints HTTP de creación SDP/session. El medio WebRTC en sí no se proxifica. |
 | Realtime SIP control plane | Soportado mediante reenvío HTTP/WS | SIP media y SIP/TLS trunking no se proxifican. |
 | Webhooks | No es responsabilidad del proxy | OpenAI llama a tu aplicación. Este servicio no recibe ni verifica webhooks. |
+
+OpenAI prevé retirar los modelos actuales de la API Speech el 2027-01-06. Para generar voz, migra a la API Realtime con `gpt-realtime-2.1-mini`. La traducción de archivos en `/v1/audio/translations` tiene prevista su retirada el 2027-02-26. [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations)
 
 ## Documentación de API
 
@@ -135,10 +140,15 @@ El documento OpenAPI describe la superficie del proxy y el comportamiento de tra
 
 `UPSTREAM_BASE_URL` debe usar HTTPS, excepto que se permite HTTP loopback para pruebas y desarrollo local.
 
+Puedes usar un origen como `https://api.openai.com` o una URL base de SDK terminada en `/v1`. Por ejemplo, con `https://gateway.example/openai/v1`, la ruta `/v1/models` se reenvía a `/openai/v1/models`. La misma regla se aplica a WebSocket.
+
 ## Ejecución Local
 
 ```bash
-cp .env.example .env
+cp -n .env.example .env
+set -a
+. ./.env
+set +a
 cargo run
 ```
 
@@ -185,6 +195,32 @@ Si `PROXY_TOKEN` está configurado, los clientes también necesitan:
 
 ```text
 x-proxy-token: <proxy token>
+```
+
+Si el proxy requiere un token, las conexiones WebSocket del navegador deben pasar por el backend de la aplicación para añadir la cabecera `x-proxy-token`.
+
+## Generación de imágenes y transcripción de audio
+
+Genera un PNG con GPT-Image-2.6 Flare. La API devuelve la imagen codificada en base64 dentro de la respuesta JSON. El ejemplo usa Python 3 para guardarla.
+
+```bash
+curl --fail -sS http://127.0.0.1:3000/v1/images/generations \
+  -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-image-2.6-flare","prompt":"A watercolor fox","output_format":"png"}' | python3 -c '
+import base64, json, sys
+from pathlib import Path
+image = json.load(sys.stdin)["data"][0]["b64_json"]
+Path("fox.png").write_bytes(base64.b64decode(image))
+'
+```
+
+Sustituye `recording.wav` por tu archivo de audio. Si el proxy requiere un token, añade la cabecera `x-proxy-token` a ambos ejemplos.
+
+```bash
+curl --fail-with-body -sS http://127.0.0.1:3000/v1/audio/transcriptions \
+  -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -F model=gpt-transcribe -F file=@recording.wav
 ```
 
 ## Ejemplos WebSocket

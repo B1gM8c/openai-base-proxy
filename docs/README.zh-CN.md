@@ -71,7 +71,7 @@ flowchart LR
 ### HTTP 数据流
 
 1. 客户端使用 OpenAI 兼容路径调用代理，例如 `/v1/responses`。
-2. 代理使用 `UPSTREAM_BASE_URL + path_and_query` 构造上游 URL。
+2. 代理把请求路径和查询参数拼接到上游地址。如果上游地址以 `/v1` 结尾，请求路径也以 `/v1` 开头，拼接时只保留一份。
 3. 移除 hop-by-hop headers、`Host`、`Content-Length` 和 `x-proxy-token`。
 4. 使用 `reqwest::Body::wrap_stream` 将请求体流式发送给上游。
 5. 将上游响应状态码、headers 和 body stream 返回给客户端。
@@ -91,26 +91,31 @@ flowchart LR
 
 ## 支持的 OpenAI API 范围
 
-因为 HTTP 转发对路径和请求体都是透明的，代理的目标是支持当前和未来所有位于 `/v1/...` 下的 OpenAI 兼容 REST 端点。
+代理会把 `/v1` 请求的路径、查询参数和请求体转发给配置的上游。要查询当前项目可用的模型，请使用与应用相同的 API key 和项目请求头，通过代理调用 `GET /v1/models`。下表说明代理能转发哪些请求。模型权限、可用参数和下线时间由上游决定。 [OpenAI models](https://developers.openai.com/api/docs/models)
 
 | 领域 | 状态 | 说明 |
 | --- | --- | --- |
-| Responses API | 支持 | HTTP 和 SSE streaming 会被转发。`/v1/responses` 支持 Responses WebSocket mode。 |
+| Responses API | 支持 | `/v1/responses` 支持 HTTP、SSE 和 WebSocket。使用 `gpt-6.2-sol` 或 `gpt-6.2-astra` 调用工具时，走 Responses API。 [OpenAI changelog](https://developers.openai.com/api/docs/changelog) |
+| Agents (beta) | 支持 | 转发 `/v1/agents/sessions` 以及该接口要求的 `OpenAI-Beta: agents=v1` 请求头。 [Agents API](https://developers.openai.com/api/docs/guides/agents-api/quickstart) |
+| Decisions | 支持 | `POST /v1/decisions` 接收结构化问题，交由 `gpt-6-luna` 处理。 [Decisions API](https://developers.openai.com/api/docs/guides/decisions) |
 | Chat Completions | 支持 | HTTP 和 streaming responses 都会透明转发。 |
 | Embeddings | 支持 | 转发 JSON 请求和响应。 |
-| Images | 支持 | JSON、multipart、streaming events 和类二进制 payload 由通用 HTTP 路径转发。 |
-| Audio | 支持 | Speech、transcription、translation、multipart uploads、SSE 和二进制音频响应由流式 HTTP 转发处理。 |
+| Images | 支持 | `POST /v1/images/generations` 接收 JSON。`POST /v1/images/edits` 接收 multipart 文件或 JSON 图片引用。两条路径均透传 GPT-Image-2.6 Sunburst 和 Flare 的输出格式、复杂度等参数。 [Image API](https://developers.openai.com/api/docs/guides/image-generation) |
+| Audio | 支持 | `POST /v1/audio/transcriptions` 以 multipart 上传录音，使用 `gpt-transcribe` 转写。代理也会转发 Speech API 的二进制音频或流式响应。 |
 | Files | 支持 | 上传和文件内容下载会被转发，包括二进制和 range-style 响应。 |
 | Uploads | 支持 | multipart upload parts 会被转发，不改写 boundaries 或重复字段。 |
 | Batches | 支持 | Batch 创建和输出文件下载会被转发。 |
-| Fine-tuning | 支持 | HTTP 端点会被转发。 |
+| Fine-tuning | 支持 | 新建任务受上游权限限制。OpenAI 计划于 2026-12-15 停止创建自助微调任务。 [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning) |
 | Moderations | 支持 | HTTP 端点会被转发。 |
-| Models | 支持 | list/retrieve/delete 请求会被转发。 |
+| Models | 支持 | 列表和单个模型查询均返回上游原始字段，包括可选的 `shutdown_date`（下线日期）。 [API](https://developers.openai.com/api/reference/resources/models/methods/list) |
+| GPT-Live | 支持 | 在 `/v1/live/sessions` 建立 WebSocket，通过首个 `session.start` 事件选择 `gpt-live-1.1`。WebRTC 客户端在同一路径通过 HTTP POST 交换 SDP。后端可通过 `/v1/live/sessions/{session_id}/attach` 建立控制用 WebSocket 连接。 [GPT-Live](https://developers.openai.com/api/docs/guides/live) |
 | Realtime WebSocket | 支持 | `/v1/realtime?model=...` 和 `/v1/realtime?call_id=...`。 |
 | Realtime translation WebSocket | 支持 | `/v1/realtime/translations?model=...`。 |
 | Realtime WebRTC setup | 支持 | HTTP SDP/session 创建端点会被转发。WebRTC 媒体本身不由本代理转发。 |
 | Realtime SIP control plane | 通过 HTTP/WS 转发支持 | 不代理 SIP media 和 SIP/TLS trunking。 |
 | Webhooks | 不属于代理职责 | OpenAI 会调用你的应用。本服务不接收或验证 webhooks。 |
+
+OpenAI 计划于 2027-01-06 下线现有 Speech API 模型。需要语音输出的应用可迁移到 Realtime API 并使用 `gpt-realtime-2.1-mini`。文件翻译端点 `/v1/audio/translations` 计划于 2027-02-26 下线。 [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations)
 
 ## API 文档
 
@@ -135,10 +140,15 @@ OpenAPI 文档描述的是代理自身的接口面和已记录的传输行为。
 
 `UPSTREAM_BASE_URL` 必须使用 HTTPS，但测试和本地开发允许使用 loopback HTTP。
 
+上游地址可以填服务根地址（如 `https://api.openai.com`），也可以填 SDK 常用的以 `/v1` 结尾的地址。例如，上游为 `https://gateway.example/openai/v1` 时，`/v1/models` 会转发到 `/openai/v1/models`。WebSocket 使用相同规则。
+
 ## 本地运行
 
 ```bash
-cp .env.example .env
+cp -n .env.example .env
+set -a
+. ./.env
+set +a
 cargo run
 ```
 
@@ -185,6 +195,32 @@ Authorization: Bearer <your OpenAI API key>
 
 ```text
 x-proxy-token: <proxy token>
+```
+
+启用代理令牌时，浏览器原生 WebSocket 需要通过应用后端连接，由后端添加 `x-proxy-token` 请求头。
+
+## 图片生成与录音转写
+
+用 GPT-Image-2.6 Flare 生成 PNG。API 在 JSON 中返回 base64，下面用 Python 3 解码并保存图片。
+
+```bash
+curl --fail -sS http://127.0.0.1:3000/v1/images/generations \
+  -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-image-2.6-flare","prompt":"A watercolor fox","output_format":"png"}' | python3 -c '
+import base64, json, sys
+from pathlib import Path
+image = json.load(sys.stdin)["data"][0]["b64_json"]
+Path("fox.png").write_bytes(base64.b64decode(image))
+'
+```
+
+将 `recording.wav` 替换为本地录音文件即可转写。如果代理设置了访问令牌，两个示例都需要添加 `x-proxy-token` 请求头。
+
+```bash
+curl --fail-with-body -sS http://127.0.0.1:3000/v1/audio/transcriptions \
+  -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -F model=gpt-transcribe -F file=@recording.wav
 ```
 
 ## WebSocket 示例
