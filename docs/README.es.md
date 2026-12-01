@@ -227,6 +227,17 @@ curl --fail-with-body -sS http://127.0.0.1:3000/v1/audio/transcriptions \
   -F model=gpt-transcribe -F file=@recording.wav
 ```
 
+### Límites de carga de imágenes
+
+El proxy transmite el cuerpo de las solicitudes HTTP a medida que lo recibe, sin imponer un límite propio al tamaño total. El tamaño que se puede enviar también depende de los límites de la puerta de enlace y de la API de destino.
+
+| Método de envío | Límites de tamaño y cantidad |
+| --- | --- |
+| Edición de imágenes por multipart | `/v1/images/edits` admite hasta 16 imágenes PNG, JPEG o WebP. La referencia oficial de multipart indica menos de 50 MB por imagen para los modelos GPT Image que enumera, hasta la versión 2.5. Hay ejemplos de carga para la versión 2.6, aunque no se especifica un límite de bytes por archivo propio de esa versión. [Referencia de multipart](https://developers.openai.com/api/reference/python/resources/images/methods/edit) · [API de edición](https://developers.openai.com/api/reference/resources/images/methods/edit) |
+| Edición de imágenes por JSON | `image_url` admite hasta 20.971.520 caracteres. En una URL de datos en Base64 también cuenta el prefijo, por lo que la imagen original debe ocupar algo menos de 15 MiB. Para imágenes más grandes, usa multipart o indica el `file_id` de una imagen ya cargada. [API de edición](https://developers.openai.com/api/reference/resources/images/methods/edit) |
+| Entrada visual en Responses por HTTP | Hasta 512 MB en total y 1.500 imágenes por solicitud. También se aplican los límites de procesamiento de imágenes y de contexto del modelo. [Requisitos de entrada visual](https://developers.openai.com/api/docs/guides/images-vision#image-input-requirements) |
+| Mensaje WebSocket | El proxy admite hasta 64 MiB por trama y 64 MiB por mensaje reconstruido, en ambos sentidos. Una imagen de 48 MiB ya ocupa 64 MiB en Base64 y supera el límite al añadir el JSON. Dividirla en varias tramas mantiene el mismo límite por mensaje. |
+
 ## Ejemplos WebSocket
 
 Si el proxy requiere un token, añade `-H "x-proxy-token: $PROXY_TOKEN"` a cada comando. La API WebSocket nativa del navegador no permite añadir esta cabecera. Inicia las conexiones protegidas por token desde el servidor de la aplicación.
@@ -297,6 +308,35 @@ WantedBy=multi-user.target
 ```
 
 Para despliegues públicos, coloca el servicio detrás de un proxy inverso TLS como Nginx, Caddy, Envoy o un balanceador de carga cloud.
+
+## Carga de archivos grandes con Nginx
+
+El valor predeterminado de `client_max_body_size` en Nginx es `1m`. Si el cuerpo de la solicitud supera el límite, Nginx devuelve HTTP 413. El valor `128m` del ejemplo se aplica al cuerpo completo, incluidas todas las imágenes, los campos del formulario y los delimitadores multipart. Es inferior a los 512 MB que admite Responses para entrada visual. Ajústalo al tamaño de las solicitudes que quieras permitir. [Límite del cuerpo en Nginx](https://nginx.org/en/docs/http/ngx_http_core_module.html#client_max_body_size)
+
+Añade este `map` al bloque `http`.
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+```
+
+Integra la siguiente configuración en la ubicación `/v1/` del bloque `server` que ya atiende las conexiones TLS.
+
+```nginx
+location /v1/ {
+    client_max_body_size 128m;
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_request_buffering off;
+    proxy_buffering off;
+}
+```
+
+La dirección de `proxy_pass` se escribe sin barra final para conservar `/v1/` en la ruta de destino. HTTP/1.1 y `proxy_request_buffering off` permiten reenviar la carga a medida que llega. Con `proxy_buffering off`, Nginx entrega los eventos SSE al cliente conforme los recibe. Valida la configuración con `nginx -t` y, si la comprobación termina correctamente, aplícala con `nginx -s reload`. [Búfer de solicitudes](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_request_buffering) · [Búfer de respuestas](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffering)
 
 ## Notas de Producción
 
