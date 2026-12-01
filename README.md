@@ -84,8 +84,10 @@ The proxy does not deserialize the OpenAI request body. JSON, multipart form dat
 2. The proxy maps `https://` upstreams to `wss://` and `http://` loopback upstreams to `ws://`.
 3. The upstream WebSocket connection is established before the client upgrade is accepted.
 4. End-to-end headers such as `Authorization`, `OpenAI-Safety-Identifier`, and `Sec-WebSocket-Protocol` are preserved.
-5. The selected upstream subprotocol is returned to the client.
+5. On a successful upgrade the client receives the selected subprotocol and end-to-end response headers, including `x-request-id` and `x-codex-turn-state` when supplied. An upstream HTTP rejection retains its status, end-to-end headers and full response body.
 6. Text, binary, ping, pong, and close frames are forwarded in both directions.
+
+Each WebSocket frame and each reassembled message can contain up to 64 MiB in either direction. Large HTTP uploads and downloads use separate streaming transfers.
 
 Unsupported WebSocket paths are left for the upstream API to accept or reject, as long as they are under `/v1/...`.
 
@@ -108,7 +110,7 @@ For requests under `/v1`, the proxy forwards the path, query and body to the con
 | Fine-tuning | Supported | Job creation is restricted. OpenAI will end self-serve job creation on 2026-12-15. [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning) |
 | Moderations | Supported | HTTP endpoints are forwarded. |
 | Models | Supported | Model lists and individual model records include upstream fields such as the optional `shutdown_date`. [API](https://developers.openai.com/api/reference/resources/models/methods/list) |
-| GPT-Live | Supported | Open a WebSocket at `/v1/live/sessions` and select `gpt-live-1.1` in the initial `session.start` event. WebRTC clients exchange SDP via HTTP POST on the same path. A backend can attach over WebSocket at `/v1/live/sessions/{session_id}/attach`. [GPT-Live](https://developers.openai.com/api/docs/guides/live) |
+| GPT-Live | Supported | Open a WebSocket at `/v1/live/sessions` and select `gpt-live-1.1` in the initial `session.start` event. WebRTC clients exchange SDP via HTTP POST on the same path. A backend can attach to an existing WebRTC or SIP session over WebSocket at `/v1/live/sessions/{session_id}/attach`. [GPT-Live](https://developers.openai.com/api/docs/guides/live) |
 | Realtime WebSocket | Supported | `/v1/realtime?model=...` and `/v1/realtime?call_id=...`. |
 | Realtime translation WebSocket | Supported | `/v1/realtime/translations?model=...`. |
 | Realtime WebRTC setup | Supported | HTTP SDP/session creation endpoints are forwarded. WebRTC media itself is not proxied. |
@@ -141,6 +143,10 @@ The OpenAPI document describes the proxy surface and documented transport behavi
 `UPSTREAM_BASE_URL` must use HTTPS, except loopback HTTP is allowed for tests and local development.
 
 Use an upstream origin (e.g. `https://api.openai.com`) or an SDK-style base ending in `/v1`. For example, `https://gateway.example/openai/v1` forwards `/v1/models` to `/openai/v1/models`. This also applies to WebSocket connections.
+
+HTTP requests and WebSocket handshakes both use the process’s `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` settings.
+
+The proxy forwards standard Bearer credentials to the configured upstream. Upstreams requiring mutual TLS (mTLS) need a client certificate, which this proxy cannot currently configure.
 
 ## Running Locally
 
@@ -197,8 +203,6 @@ If `PROXY_TOKEN` is configured, clients also need:
 x-proxy-token: <proxy token>
 ```
 
-Browser WebSocket clients using a protected proxy need an application backend to supply the `x-proxy-token` header.
-
 ## Image generation and audio transcription
 
 Generate a PNG with GPT-Image-2.6 Flare. The API returns base64 in JSON. This example uses Python 3 to save the image.
@@ -224,6 +228,8 @@ curl --fail-with-body -sS http://127.0.0.1:3000/v1/audio/transcriptions \
 ```
 
 ## WebSocket Examples
+
+If the proxy requires a token, add `-H "x-proxy-token: $PROXY_TOKEN"` to each command. Native browser WebSockets cannot set this header. Use your application backend for a token-protected handshake.
 
 Realtime:
 

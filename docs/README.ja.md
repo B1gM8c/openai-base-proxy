@@ -84,8 +84,10 @@ flowchart LR
 2. プロキシは `https://` の上流を `wss://` に、loopback の `http://` 上流を `ws://` に変換します。
 3. クライアントの upgrade を受け入れる前に、上流 WebSocket 接続を確立します。
 4. `Authorization`、`OpenAI-Safety-Identifier`、`Sec-WebSocket-Protocol` などの end-to-end headers を保持します。
-5. 上流が選択した subprotocol をクライアントへ返します。
+5. アップグレードに成功すると、クライアントは選択されたサブプロトコルと上流のエンドツーエンドの応答ヘッダーを受け取ります。上流が返す `x-request-id` や `x-codex-turn-state` も含まれます。上流が HTTP でハンドシェイクを拒否した場合は、ステータス、エンドツーエンドのヘッダー、応答本文全体が転送されます。
 6. text、binary、ping、pong、close frames を双方向に転送します。
+
+どちらの方向も、WebSocket の各フレームと再構成後のメッセージの上限はそれぞれ 64 MiB です。HTTP による大容量ファイルの送受信にはストリーミングを使用します。
 
 サポート外の WebSocket パスでも、`/v1/...` 配下であれば上流 API が受け入れるか拒否するかを判断します。
 
@@ -108,7 +110,7 @@ flowchart LR
 | Fine-tuning | 対応 | ジョブを作成できる組織は限られています。OpenAI はセルフサービスでの新規ジョブ作成を 2026-12-15 に終了する予定です。 [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning) |
 | Moderations | 対応 | HTTP エンドポイントを転送します。 |
 | Models | 対応 | モデル一覧と個別モデルの応答は、提供終了日を示す任意項目 `shutdown_date` を含めて転送されます。 [API](https://developers.openai.com/api/reference/resources/models/methods/list) |
-| GPT-Live | 対応 | `/v1/live/sessions` に WebSocket で接続し、最初の `session.start` イベントで `gpt-live-1.1` を指定します。WebRTC では同じパスへの HTTP POST で SDP を交換します。バックエンドは `/v1/live/sessions/{session_id}/attach` に WebSocket で接続できます。 [GPT-Live](https://developers.openai.com/api/docs/guides/live) |
+| GPT-Live | 対応 | `/v1/live/sessions` に WebSocket で接続し、最初の `session.start` イベントで `gpt-live-1.1` を指定します。WebRTC では同じパスへの HTTP POST で SDP を交換します。バックエンドは `/v1/live/sessions/{session_id}/attach` を使って、既存の WebRTC または SIP セッションに WebSocket で接続できます。 [GPT-Live](https://developers.openai.com/api/docs/guides/live) |
 | Realtime WebSocket | 対応 | `/v1/realtime?model=...` と `/v1/realtime?call_id=...`。 |
 | Realtime translation WebSocket | 対応 | `/v1/realtime/translations?model=...`。 |
 | Realtime WebRTC setup | 対応 | HTTP SDP/session 作成エンドポイントを転送します。WebRTC メディア自体はプロキシしません。 |
@@ -141,6 +143,10 @@ OpenAPI ドキュメントは、プロキシの表面と文書化された転送
 `UPSTREAM_BASE_URL` は HTTPS である必要があります。ただし、テストとローカル開発では loopback HTTP が許可されます。
 
 上流には `https://api.openai.com` のようなオリジン、または末尾が `/v1` の SDK 形式の URL を指定できます。たとえば `https://gateway.example/openai/v1` の場合、`/v1/models` は `/openai/v1/models` に転送されます。WebSocket にも同じ規則が適用されます。
+
+HTTP リクエストと WebSocket ハンドシェイクの両方に、プロセスの `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` の設定が適用されます。
+
+プロキシは設定された上流に標準の Bearer 認証情報を転送します。相互 TLS（mTLS）が必須の上流ではクライアント証明書が必要ですが、このプロキシには現在、証明書の設定項目がありません。
 
 ## ローカル実行
 
@@ -197,8 +203,6 @@ Authorization: Bearer <your OpenAI API key>
 x-proxy-token: <proxy token>
 ```
 
-プロキシトークンを有効にした場合、ブラウザの WebSocket はアプリのバックエンド経由で接続し、バックエンドで `x-proxy-token` ヘッダーを付与します。
-
 ## 画像生成と録音の文字起こし
 
 GPT-Image-2.6 Flare で PNG を生成します。画像は JSON 内の base64 として返るため、ここでは Python 3 で復号して保存します。
@@ -224,6 +228,8 @@ curl --fail-with-body -sS http://127.0.0.1:3000/v1/audio/transcriptions \
 ```
 
 ## WebSocket の例
+
+プロキシにトークンを設定した場合は、各コマンドに `-H "x-proxy-token: $PROXY_TOKEN"` を追加してください。ブラウザーの標準 WebSocket API ではこのヘッダーを指定できないため、トークンが必要なハンドシェイクはアプリケーションのバックエンドから開始してください。
 
 Realtime:
 

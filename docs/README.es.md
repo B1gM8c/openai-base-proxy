@@ -84,8 +84,10 @@ El proxy no deserializa el cuerpo de la solicitud OpenAI. JSON, multipart form d
 2. El proxy mapea upstreams `https://` a `wss://` y upstreams loopback `http://` a `ws://`.
 3. La conexión WebSocket upstream se establece antes de aceptar el upgrade del cliente.
 4. Se conservan headers end-to-end como `Authorization`, `OpenAI-Safety-Identifier` y `Sec-WebSocket-Protocol`.
-5. El subprotocolo seleccionado por el upstream se devuelve al cliente.
+5. Cuando se acepta la conexión, el cliente recibe el subprotocolo elegido y las cabeceras de respuesta de extremo a extremo, incluidas `x-request-id` y `x-codex-turn-state` si el proveedor las envía. Si el proveedor rechaza la conexión mediante HTTP, se conservan el estado, las cabeceras de extremo a extremo y el cuerpo completo.
 6. Los frames text, binary, ping, pong y close se reenvían en ambas direcciones.
+
+En ambos sentidos, el límite es de 64 MiB por trama WebSocket y por mensaje reconstruido. Las cargas y descargas de archivos grandes por HTTP se transmiten en streaming.
 
 Las rutas WebSocket no soportadas se dejan para que el API upstream las acepte o rechace, siempre que estén bajo `/v1/...`.
 
@@ -108,7 +110,7 @@ El proxy envía la ruta, los parámetros de consulta y el cuerpo de las solicitu
 | Fine-tuning | Soportado | La creación de trabajos está restringida. OpenAI prevé retirar la creación de trabajos de autoservicio el 2026-12-15. [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning) |
 | Moderations | Soportado | Los endpoints HTTP se reenvían. |
 | Models | Soportado | El listado y la consulta de un modelo devuelven los campos del proveedor, como la fecha de retirada opcional `shutdown_date`. [API](https://developers.openai.com/api/reference/resources/models/methods/list) |
-| GPT-Live | Soportado | Abre un WebSocket en `/v1/live/sessions` y selecciona `gpt-live-1.1` en el primer evento `session.start`. Los clientes WebRTC intercambian SDP mediante HTTP POST en la misma ruta. El servidor de la aplicación puede conectarse por WebSocket a `/v1/live/sessions/{session_id}/attach`. [GPT-Live](https://developers.openai.com/api/docs/guides/live) |
+| GPT-Live | Soportado | Abre un WebSocket en `/v1/live/sessions` y selecciona `gpt-live-1.1` en el primer evento `session.start`. Los clientes WebRTC intercambian SDP mediante HTTP POST en la misma ruta. El servidor de la aplicación puede acceder a una sesión WebRTC o SIP existente por WebSocket en `/v1/live/sessions/{session_id}/attach`. [GPT-Live](https://developers.openai.com/api/docs/guides/live) |
 | Realtime WebSocket | Soportado | `/v1/realtime?model=...` y `/v1/realtime?call_id=...`. |
 | Realtime translation WebSocket | Soportado | `/v1/realtime/translations?model=...`. |
 | Realtime WebRTC setup | Soportado | Se reenvían endpoints HTTP de creación SDP/session. El medio WebRTC en sí no se proxifica. |
@@ -141,6 +143,10 @@ El documento OpenAPI describe la superficie del proxy y el comportamiento de tra
 `UPSTREAM_BASE_URL` debe usar HTTPS, excepto que se permite HTTP loopback para pruebas y desarrollo local.
 
 Puedes usar un origen como `https://api.openai.com` o una URL base de SDK terminada en `/v1`. Por ejemplo, con `https://gateway.example/openai/v1`, la ruta `/v1/models` se reenvía a `/openai/v1/models`. La misma regla se aplica a WebSocket.
+
+Las solicitudes HTTP y los enlaces WebSocket utilizan las variables `HTTP_PROXY`, `HTTPS_PROXY` y `NO_PROXY` del proceso.
+
+El proxy reenvía las credenciales Bearer estándar al proveedor configurado. Los proveedores que exigen TLS mutuo (mTLS) requieren un certificado de cliente que el proxy actualmente no permite configurar.
 
 ## Ejecución Local
 
@@ -197,8 +203,6 @@ Si `PROXY_TOKEN` está configurado, los clientes también necesitan:
 x-proxy-token: <proxy token>
 ```
 
-Si el proxy requiere un token, las conexiones WebSocket del navegador deben pasar por el backend de la aplicación para añadir la cabecera `x-proxy-token`.
-
 ## Generación de imágenes y transcripción de audio
 
 Genera un PNG con GPT-Image-2.6 Flare. La API devuelve la imagen codificada en base64 dentro de la respuesta JSON. El ejemplo usa Python 3 para guardarla.
@@ -224,6 +228,8 @@ curl --fail-with-body -sS http://127.0.0.1:3000/v1/audio/transcriptions \
 ```
 
 ## Ejemplos WebSocket
+
+Si el proxy requiere un token, añade `-H "x-proxy-token: $PROXY_TOKEN"` a cada comando. La API WebSocket nativa del navegador no permite añadir esta cabecera. Inicia las conexiones protegidas por token desde el servidor de la aplicación.
 
 Realtime:
 

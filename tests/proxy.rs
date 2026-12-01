@@ -723,6 +723,114 @@ async fn websocket_subprotocols_are_forwarded_and_selected_protocol_is_returned(
 }
 
 #[tokio::test]
+async fn responses_websocket_handshake_preserves_end_to_end_metadata() {
+    let upstream = Router::new().route(
+        "/v1/responses",
+        axum::routing::get(|ws: WebSocketUpgrade| async move {
+            let mut response = ws.on_upgrade(|_| async {});
+            let headers = response.headers_mut();
+            headers.insert(header::CONNECTION, "Upgrade, x-one-hop".parse().unwrap());
+            headers.insert("x-one-hop", "upstream-only".parse().unwrap());
+            headers.insert("x-codex-turn-state", "turn-state".parse().unwrap());
+            headers.insert("x-request-id", "req_ws".parse().unwrap());
+            headers.append("set-cookie", "first=one".parse().unwrap());
+            headers.append("set-cookie", "second=two".parse().unwrap());
+            headers.insert("keep-alive", "timeout=15".parse().unwrap());
+            headers.insert("x-proxy-token", "local-only".parse().unwrap());
+            response
+        }),
+    );
+    let config = ProxyConfig::new(spawn_server(upstream).await).unwrap();
+    let proxy_url = spawn_server(app(AppState::new(config).unwrap())).await;
+    let url = proxy_url.replacen("http://", "ws://", 1) + "/v1/responses";
+    let (_socket, response) = connect_async(url).await.unwrap();
+    let headers = response.headers();
+    assert_eq!(headers["x-codex-turn-state"], "turn-state");
+    assert_eq!(headers["x-request-id"], "req_ws");
+    assert_eq!(
+        headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .collect::<Vec<_>>(),
+        ["first=one", "second=two"]
+    );
+    assert!(!headers.contains_key("x-one-hop"));
+    assert!(!headers.contains_key("keep-alive"));
+    assert!(!headers.contains_key("x-proxy-token"));
+    assert_eq!(
+        headers.get_all(header::SEC_WEBSOCKET_ACCEPT).iter().count(),
+        1
+    );
+    assert_eq!(headers.get_all(header::CONNECTION).iter().count(), 1);
+}
+
+#[tokio::test]
+async fn invalid_upstream_websocket_negotiation_returns_bad_gateway() {
+    for (name, value) in [
+        (header::SEC_WEBSOCKET_ACCEPT, "incorrect-key"),
+        (header::SEC_WEBSOCKET_PROTOCOL, "unoffered"),
+        (header::SEC_WEBSOCKET_EXTENSIONS, "permessage-deflate"),
+    ] {
+        let upstream = Router::new().route(
+            "/v1/responses",
+            axum::routing::get(move |ws: WebSocketUpgrade| async move {
+                let mut response = ws.on_upgrade(|_| async {});
+                response.headers_mut().insert(name, value.parse().unwrap());
+                response
+            }),
+        );
+        let state = AppState::new(ProxyConfig::new(spawn_server(upstream).await).unwrap()).unwrap();
+        let proxy_url = spawn_server(app(state)).await;
+        let url = proxy_url.replacen("http://", "ws://", 1) + "/v1/responses";
+        let error = connect_async(url).await.unwrap_err();
+        assert!(
+            matches!(error, tokio_tungstenite::tungstenite::Error::Http(r) if r.status() == StatusCode::BAD_GATEWAY)
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejected_websocket_upgrade_streams_the_complete_http_error_body() {
+    let upstream = Router::new().route(
+        "/v1/responses",
+        axum::routing::get(|| async {
+            let chunks = futures_util::stream::once(async { Ok::<_, Infallible>(r#"{"error":"#) })
+                .chain(futures_util::stream::once(async {
+                    sleep(Duration::from_millis(50)).await;
+                    Ok(r#"{"code":"rate_limit_exceeded"}}"#)
+                }));
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [
+                    ("content-type", "application/json"),
+                    ("x-request-id", "req-delayed-error"),
+                ],
+                Body::from_stream(chunks),
+            )
+        }),
+    );
+    let config = ProxyConfig::new(spawn_server(upstream).await).unwrap();
+    let proxy_url = spawn_server(app(AppState::new(config).unwrap())).await;
+    let response = reqwest::Client::new()
+        .get(format!("{proxy_url}/v1/responses"))
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()["x-request-id"], "req-delayed-error");
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    assert_eq!(
+        response.bytes().await.unwrap(),
+        r#"{"error":{"code":"rate_limit_exceeded"}}"#
+    );
+}
+
+#[tokio::test]
 async fn websocket_upstream_handshake_errors_preserve_status_headers_and_body() {
     let upstream_url = spawn_rejecting_websocket_upstream().await;
     let proxy_url = spawn_server(app(
