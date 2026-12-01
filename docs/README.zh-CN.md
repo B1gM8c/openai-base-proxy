@@ -84,8 +84,10 @@ flowchart LR
 2. 代理将 `https://` 上游映射为 `wss://`，将 loopback `http://` 上游映射为 `ws://`。
 3. 在接受客户端 upgrade 之前，先建立上游 WebSocket 连接。
 4. 保留 `Authorization`、`OpenAI-Safety-Identifier` 和 `Sec-WebSocket-Protocol` 等端到端 headers。
-5. 将上游选中的 subprotocol 返回给客户端。
+5. 升级成功后，客户端收到协商选定的子协议及上游端到端响应头，例如上游返回的 `x-request-id` 和 `x-codex-turn-state`。上游以 HTTP 响应拒绝握手时，代理保留原状态码、端到端响应头和完整响应体。
 6. 双向转发 text、binary、ping、pong 和 close frames。
+
+两个方向的 WebSocket 单帧和分片重组后的单条消息上限均为 64 MiB。通过 HTTP 上传或下载大文件时，数据仍按流传输。
 
 只要路径位于 `/v1/...` 下，不支持的 WebSocket 路径会交给上游 API 自行接受或拒绝。
 
@@ -108,7 +110,7 @@ flowchart LR
 | Fine-tuning | 支持 | 新建任务受上游权限限制。OpenAI 计划于 2026-12-15 停止创建自助微调任务。 [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning) |
 | Moderations | 支持 | HTTP 端点会被转发。 |
 | Models | 支持 | 列表和单个模型查询均返回上游原始字段，包括可选的 `shutdown_date`（下线日期）。 [API](https://developers.openai.com/api/reference/resources/models/methods/list) |
-| GPT-Live | 支持 | 在 `/v1/live/sessions` 建立 WebSocket，通过首个 `session.start` 事件选择 `gpt-live-1.1`。WebRTC 客户端在同一路径通过 HTTP POST 交换 SDP。后端可通过 `/v1/live/sessions/{session_id}/attach` 建立控制用 WebSocket 连接。 [GPT-Live](https://developers.openai.com/api/docs/guides/live) |
+| GPT-Live | 支持 | 在 `/v1/live/sessions` 建立 WebSocket，通过首个 `session.start` 事件选择 `gpt-live-1.1`。WebRTC 客户端在同一路径通过 HTTP POST 交换 SDP。后端可通过 `/v1/live/sessions/{session_id}/attach` 建立 WebSocket 连接，控制已有的 WebRTC 或 SIP 会话。 [GPT-Live](https://developers.openai.com/api/docs/guides/live) |
 | Realtime WebSocket | 支持 | `/v1/realtime?model=...` 和 `/v1/realtime?call_id=...`。 |
 | Realtime translation WebSocket | 支持 | `/v1/realtime/translations?model=...`。 |
 | Realtime WebRTC setup | 支持 | HTTP SDP/session 创建端点会被转发。WebRTC 媒体本身不由本代理转发。 |
@@ -141,6 +143,10 @@ OpenAPI 文档描述的是代理自身的接口面和已记录的传输行为。
 `UPSTREAM_BASE_URL` 必须使用 HTTPS，但测试和本地开发允许使用 loopback HTTP。
 
 上游地址可以填服务根地址（如 `https://api.openai.com`），也可以填 SDK 常用的以 `/v1` 结尾的地址。例如，上游为 `https://gateway.example/openai/v1` 时，`/v1/models` 会转发到 `/openai/v1/models`。WebSocket 使用相同规则。
+
+HTTP 请求和 WebSocket 握手都遵循代理进程的 `HTTP_PROXY`、`HTTPS_PROXY` 和 `NO_PROXY` 设置。
+
+代理会向配置的上游转发标准 Bearer 凭据。要求双向 TLS（mTLS）的上游还需要客户端证书，当前代理未提供证书配置项。
 
 ## 本地运行
 
@@ -197,8 +203,6 @@ Authorization: Bearer <your OpenAI API key>
 x-proxy-token: <proxy token>
 ```
 
-启用代理令牌时，浏览器原生 WebSocket 需要通过应用后端连接，由后端添加 `x-proxy-token` 请求头。
-
 ## 图片生成与录音转写
 
 用 GPT-Image-2.6 Flare 生成 PNG。API 在 JSON 中返回 base64，下面用 Python 3 解码并保存图片。
@@ -224,6 +228,8 @@ curl --fail-with-body -sS http://127.0.0.1:3000/v1/audio/transcriptions \
 ```
 
 ## WebSocket 示例
+
+启用代理令牌后，每条命令都需添加 `-H "x-proxy-token: $PROXY_TOKEN"`。浏览器原生 WebSocket 无法设置这个请求头，可由应用后端发起需要代理令牌的握手。
 
 Realtime：
 

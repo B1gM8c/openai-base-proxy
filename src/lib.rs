@@ -16,15 +16,14 @@ use axum::routing::get;
 use futures_util::StreamExt;
 use futures_util::{SinkExt, stream::SplitSink};
 use thiserror::Error;
-use tokio::net::TcpStream;
 use tokio::time::timeout;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::Request as WebSocketRequest;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
+use tokio_tungstenite::tungstenite::handshake::{client::generate_key, derive_accept_key};
 use tokio_tungstenite::tungstenite::protocol::frame::{
     CloseFrame as TungsteniteCloseFrame, coding::CloseCode as TungsteniteCloseCode,
 };
-use tokio_tungstenite::tungstenite::{Error as TungsteniteError, Message as TungsteniteMessage};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use url::Url;
 
 const DEFAULT_UPSTREAM_BASE_URL: &str = "https://api.openai.com";
@@ -32,6 +31,7 @@ const DEFAULT_BIND_ADDR: &str = "0.0.0.0:3000";
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 30;
 const X_PROXY_TOKEN: &str = "x-proxy-token";
 const CLOSE_INTERNAL_ERROR: u16 = 1011;
+const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 64 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyConfig {
@@ -91,22 +91,34 @@ impl ProxyConfig {
 #[derive(Clone)]
 pub struct AppState {
     client: reqwest::Client,
+    websocket_client: reqwest::Client,
     config: ProxyConfig,
 }
 
 impl AppState {
     pub fn new(config: ProxyConfig) -> Result<Self, ConfigError> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_gzip()
-            .no_brotli()
-            .no_zstd()
-            .no_deflate()
-            .connect_timeout(config.connect_timeout)
+        let client_builder = || {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_gzip()
+                .no_brotli()
+                .no_zstd()
+                .no_deflate()
+                .connect_timeout(config.connect_timeout)
+        };
+        let client = client_builder()
             .build()
             .map_err(ConfigError::BuildHttpClient)?;
-
-        Ok(Self { client, config })
+        // RFC 6455 Upgrade requires HTTP/1.1 even when the server advertises h2 via ALPN.
+        let websocket_client = client_builder()
+            .http1_only()
+            .build()
+            .map_err(ConfigError::BuildHttpClient)?;
+        Ok(Self {
+            client,
+            websocket_client,
+            config,
+        })
     }
 
     pub fn config(&self) -> &ProxyConfig {
@@ -306,7 +318,7 @@ async fn proxy_websocket(
         );
     }
 
-    let upstream_url = match build_upstream_websocket_url(&state.config, &uri) {
+    let upstream_url = match build_upstream_url(&state.config, &uri) {
         Ok(url) => url,
         Err(_) => {
             return proxy_error(
@@ -317,26 +329,22 @@ async fn proxy_websocket(
         }
     };
 
-    let upstream_request = match build_upstream_websocket_request(&upstream_url, &headers) {
-        Ok(request) => request,
-        Err(_) => {
-            return proxy_error(
-                StatusCode::BAD_GATEWAY,
-                "invalid_upstream_websocket_request",
-                "proxy could not build upstream websocket request",
-            );
-        }
-    };
+    let forwarded = filter_websocket_handshake_headers(&headers, HeaderDirection::Request);
+    let key = generate_key();
+    let opening = state
+        .websocket_client
+        .get(upstream_url)
+        .headers(forwarded.clone())
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, &key)
+        .send();
 
-    let upstream_connection = match timeout(
-        state.config.connect_timeout,
-        connect_async(upstream_request),
-    )
-    .await
-    {
-        Ok(Ok(connection)) => connection,
-        Ok(Err(error)) => return websocket_handshake_error_response(error),
-        Err(_) => {
+    let upstream_response = match timeout(state.config.connect_timeout, opening).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) if !err.is_timeout() => return websocket_connect_error(),
+        _ => {
             return proxy_error(
                 StatusCode::GATEWAY_TIMEOUT,
                 "upstream_timeout",
@@ -344,23 +352,46 @@ async fn proxy_websocket(
             );
         }
     };
-
-    let (upstream_websocket, upstream_response) = upstream_connection;
-    let selected_protocol = upstream_response
+    if upstream_response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        // The server declined the upgrade. Keep its HTTP decoder attached until EOF.
+        let status = upstream_response.status();
+        let headers = filter_response_headers(upstream_response.headers());
+        return build_response(
+            status,
+            headers,
+            Body::new(reqwest::Body::from(upstream_response)),
+        );
+    }
+    if !valid_websocket_accept(upstream_response.headers(), &key, &forwarded) {
+        return websocket_connect_error();
+    }
+    // Large Base64 media events can arrive as a single frame on either leg.
+    let mut websocket = websocket
+        .max_message_size(MAX_WEBSOCKET_MESSAGE_BYTES)
+        .max_frame_size(MAX_WEBSOCKET_MESSAGE_BYTES);
+    let upstream_config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES));
+    let mut metadata =
+        filter_websocket_handshake_headers(upstream_response.headers(), HeaderDirection::Response);
+    metadata.remove(header::SEC_WEBSOCKET_PROTOCOL);
+    if let Some(protocol) = upstream_response
         .headers()
         .get(header::SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+    {
+        websocket.set_selected_protocol(protocol.clone());
+    }
 
-    let websocket = if let Some(protocol) = selected_protocol {
-        websocket.protocols([protocol])
-    } else {
-        websocket
+    let Ok(upgraded) = upstream_response.upgrade().await else {
+        return websocket_connect_error();
     };
-
-    websocket.on_upgrade(move |client_websocket| async move {
+    let upstream_websocket =
+        WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(upstream_config)).await;
+    let mut response = websocket.on_upgrade(move |client_websocket| async move {
         bridge_websockets(client_websocket, upstream_websocket).await;
-    })
+    });
+    response.headers_mut().extend(metadata);
+    response
 }
 
 pub fn build_upstream_url(config: &ProxyConfig, uri: &Uri) -> Result<String, ProxyError> {
@@ -452,8 +483,11 @@ fn should_filter_header(
         || name == header::CONTENT_LENGTH
 }
 
-fn filter_websocket_handshake_headers(headers: &HeaderMap) -> HeaderMap {
-    let mut filtered = filter_request_headers(headers);
+fn filter_websocket_handshake_headers(
+    headers: &HeaderMap,
+    direction: HeaderDirection,
+) -> HeaderMap {
+    let mut filtered = filter_headers(headers, direction);
     for name in [
         "sec-websocket-accept",
         "sec-websocket-extensions",
@@ -506,21 +540,34 @@ fn is_supported_openai_websocket_path(uri: &Uri) -> bool {
     uri.path().starts_with("/v1/")
 }
 
-fn build_upstream_websocket_request(
-    upstream_url: &str,
-    headers: &HeaderMap,
-) -> Result<WebSocketRequest<()>, TungsteniteError> {
-    let mut request = upstream_url.into_client_request()?;
-    let filtered_headers = filter_websocket_handshake_headers(headers);
-    for (name, value) in filtered_headers.iter() {
-        request.headers_mut().append(name.clone(), value.clone());
+fn valid_websocket_accept(response: &HeaderMap, key: &str, offer: &HeaderMap) -> bool {
+    // Extensions are removed from the offer because each hop has its own frame codec.
+    if !is_websocket_request(response) || response.contains_key(header::SEC_WEBSOCKET_EXTENSIONS) {
+        return false;
     }
-    Ok(request)
+    let mut accepts = response.get_all(header::SEC_WEBSOCKET_ACCEPT).iter();
+    let expected = derive_accept_key(key.as_bytes());
+    if accepts.next().map(|value| value.as_bytes()) != Some(expected.as_bytes())
+        || accepts.next().is_some()
+    {
+        return false;
+    }
+    let mut selected = response.get_all(header::SEC_WEBSOCKET_PROTOCOL).iter();
+    let Some(protocol) = selected.next() else {
+        return true;
+    };
+    selected.next().is_none()
+        && offer
+            .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|value| !value.trim().is_empty() && value.trim().as_bytes() == protocol.as_bytes())
 }
 
 async fn bridge_websockets(
     client_websocket: WebSocket,
-    upstream_websocket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    upstream_websocket: WebSocketStream<reqwest::Upgraded>,
 ) {
     let (mut client_sender, mut client_receiver) = client_websocket.split();
     let (mut upstream_sender, mut upstream_receiver) = upstream_websocket.split();
@@ -674,21 +721,12 @@ fn build_response(status: StatusCode, headers: HeaderMap, body: Body) -> Respons
     })
 }
 
-fn websocket_handshake_error_response(error: TungsteniteError) -> Response<Body> {
-    match error {
-        TungsteniteError::Http(response) => {
-            let (parts, body) = (*response).into_parts();
-            let status =
-                StatusCode::from_u16(parts.status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            let headers = filter_response_headers(&parts.headers);
-            build_response(status, headers, Body::from(body.unwrap_or_default()))
-        }
-        _ => proxy_error(
-            StatusCode::BAD_GATEWAY,
-            "upstream_websocket_connect_error",
-            "upstream websocket connection failed",
-        ),
-    }
+fn websocket_connect_error() -> Response<Body> {
+    proxy_error(
+        StatusCode::BAD_GATEWAY,
+        "upstream_websocket_connect_error",
+        "upstream websocket connection failed",
+    )
 }
 
 fn proxy_error(status: StatusCode, code: &str, message: &str) -> Response<Body> {

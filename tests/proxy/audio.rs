@@ -1,5 +1,47 @@
 use super::*;
 use axum::routing::{get, post};
+use tokio_tungstenite::connect_async_with_config;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+#[tokio::test]
+async fn websocket_forwards_large_single_frame_in_both_directions() {
+    // A 12 MiB audio chunk occupies 16 MiB in Base64, before the JSON envelope.
+    let event = format!(
+        r#"{{"type":"input_audio_buffer.append","audio":"{}"}}"#,
+        "A".repeat(16 << 20)
+    );
+    let frame_size = event.len();
+    let path = "/v1/realtime";
+    let upstream = Router::new().route(
+        path,
+        get(move |ws: WebSocketUpgrade| async move {
+            ws.max_frame_size(frame_size)
+                .on_upgrade(|mut socket| async move {
+                    if let Some(Ok(message)) = socket.recv().await {
+                        socket.send(message).await.unwrap();
+                    }
+                })
+        }),
+    );
+    let upstream_url = spawn_server(upstream).await;
+    let proxy_url = spawn_server(app(
+        AppState::new(ProxyConfig::new(upstream_url).unwrap()).unwrap()
+    ))
+    .await;
+    let url = proxy_url.replacen("http://", "ws://", 1) + path;
+    let config = WebSocketConfig::default().max_frame_size(Some(frame_size));
+    let (mut client, _) = connect_async_with_config(url, Some(config), false)
+        .await
+        .unwrap();
+    let message = TungsteniteMessage::Text(event.into());
+    client.send(message.clone()).await.unwrap();
+    let echoed = timeout(Duration::from_secs(10), client.next())
+        .await
+        .expect("the proxy should relay the large frame")
+        .unwrap()
+        .unwrap();
+    assert!(echoed == message);
+}
 
 #[tokio::test]
 async fn live_sessions_accepts_http_setup_and_websocket_events_on_the_same_path() {
