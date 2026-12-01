@@ -227,6 +227,17 @@ curl --fail-with-body -sS http://127.0.0.1:3000/v1/audio/transcriptions \
   -F model=gpt-transcribe -F file=@recording.wav
 ```
 
+### 图片上传大小限制
+
+Rust 代理按流转发 HTTP 请求体，没有设置单张图片或整个上传请求的大小上限。部署入口和上游 API 都可以限制上传大小。
+
+| 图片传法 | 限制怎么算 |
+| --- | --- |
+| 用 multipart 上传文件到 `POST /v1/images/edits` | 最多 **16 张输入图**。OpenAI 的 multipart 参考对列出的 GPT Image 模型（截至 2.5）要求每张 PNG、JPEG 或 WebP **小于 50 MB**。官方给出了 2.6 的上传示例，但未单独注明其单图字节上限。[multipart 字段参考](https://developers.openai.com/api/reference/python/resources/images/methods/edit) · [编辑示例](https://developers.openai.com/api/reference/resources/images/methods/edit) |
+| 在 `POST /v1/images/edits` 的 JSON 中内嵌 Base64 | 每个 `images[].image_url` 最多 **20,971,520 个字符**，包含 `data:image/...;base64,` 前缀。换算后原图须**略小于 15 MiB**。更大的图片可用 multipart 上传，或先上传文件再传 `file_id`。[图片编辑 API](https://developers.openai.com/api/reference/resources/images/methods/edit) |
+| 通过 HTTP 调 `POST /v1/responses` 看图 | OpenAI 列出的上限是**整次请求 512 MB、最多 1,500 张图**。图片尺寸、细节级别和模型上下文窗口还可能让请求更早达到限制。[视觉输入要求](https://developers.openai.com/api/docs/guides/images-vision#image-input-requirements) |
+| 在 WebSocket 消息中内嵌图片 | 代理双向均限制为**单帧 64 MiB、完整消息 64 MiB**。48 MiB 的原图编码成 Base64 就已占满 64 MiB，加上 JSON 就会超限。拆成多帧仍受完整消息上限约束。 |
+
 ## WebSocket 示例
 
 启用代理令牌后，每条命令都需添加 `-H "x-proxy-token: $PROXY_TOKEN"`。浏览器原生 WebSocket 无法设置这个请求头，可由应用后端发起需要代理令牌的握手。
@@ -297,6 +308,35 @@ WantedBy=multi-user.target
 ```
 
 公网部署时，请将服务放在 Nginx、Caddy、Envoy 或云负载均衡等 TLS 反向代理之后。
+
+## Nginx 大文件上传配置
+
+Nginx 默认使用 `client_max_body_size 1m`，请求体超限时会返回 `413`。下面示例允许**整次请求最多 128 MiB**，多张图片、其他表单字段和 multipart 边界都算在内。按业务需要调整这个值。例如，200 MB 的视觉请求会被这个示例配置挡在 Rust 代理之前。[Nginx 请求体大小指令](https://nginx.org/en/docs/http/ngx_http_core_module.html#client_max_body_size)
+
+将这段 `map` 放在 Nginx 的 `http` 块内，让普通 HTTP 请求和 WebSocket 升级共用同一个 location。
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+```
+
+将下面的 location 加入现有 TLS `server` 块。如果已有 `/v1/` location，就把指令合并进去。将地址换成 Nginx 能访问到的 Rust 代理地址，并保留 `proxy_pass` 不带尾部斜杠的写法，以便向上游传递完整的 `/v1/` 路径。
+
+```nginx
+location /v1/ {
+    client_max_body_size 128m;
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_request_buffering off;
+    proxy_buffering off;
+}
+```
+
+`proxy_request_buffering off` 配合 HTTP/1.1，使分块上传也能边接收边转发。`proxy_buffering off` 则让 SSE 等响应及时返回客户端。修改后先执行 `nginx -t`，通过后再重载配置。[Nginx 代理模块](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_request_buffering) · [WebSocket 转发](https://nginx.org/en/docs/http/websocket.html)
 
 ## 生产环境注意事项
 

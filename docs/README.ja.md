@@ -227,6 +227,17 @@ curl --fail-with-body -sS http://127.0.0.1:3000/v1/audio/transcriptions \
   -F model=gpt-transcribe -F file=@recording.wav
 ```
 
+### 画像アップロードのサイズ制限
+
+このプロキシは HTTP リクエストの本文をストリーミングで転送し、合計サイズに独自の上限を設けていません。実際に送信できるサイズは、手前のゲートウェイと上流 API の制限にも左右されます。
+
+| 送信方法 | サイズと枚数の上限 |
+| --- | --- |
+| Images 編集 API の multipart | `/v1/images/edits` には PNG、JPEG、WebP を最大 16 枚送信できます。公式の multipart リファレンスでは、記載対象の GPT Image モデル（2.5 まで）は 1 枚あたり 50 MB 未満です。2.6 のアップロード例もありますが、2.6 固有のバイト上限は明記されていません。 [multipart リファレンス](https://developers.openai.com/api/reference/python/resources/images/methods/edit)・[画像編集 API](https://developers.openai.com/api/reference/resources/images/methods/edit) |
+| Images 編集 API の JSON | `image_url` は最大 20,971,520 文字です。Base64 の data URL では接頭辞も含むため、元画像の上限は 15 MiB をわずかに下回ります。より大きい画像は multipart で送るか、アップロードした画像の `file_id` を指定してください。 [画像編集 API](https://developers.openai.com/api/reference/resources/images/methods/edit) |
+| Responses API の画像入力（HTTP） | 1 リクエストの合計は最大 512 MB、画像は最大 1,500 枚です。モデルごとの画像処理とコンテキスト長の制限も適用されます。 [画像入力の要件](https://developers.openai.com/api/docs/guides/images-vision#image-input-requirements) |
+| WebSocket メッセージ | このプロキシでは双方向とも 1 フレームあたり 64 MiB、再構成後のメッセージ全体で 64 MiB が上限です。48 MiB の画像は Base64 だけで 64 MiB に達し、JSON に入れると上限を超えます。フレームを分割してもメッセージ全体の上限は変わりません。 |
+
 ## WebSocket の例
 
 プロキシにトークンを設定した場合は、各コマンドに `-H "x-proxy-token: $PROXY_TOKEN"` を追加してください。ブラウザーの標準 WebSocket API ではこのヘッダーを指定できないため、トークンが必要なハンドシェイクはアプリケーションのバックエンドから開始してください。
@@ -297,6 +308,35 @@ WantedBy=multi-user.target
 ```
 
 公開環境では、Nginx、Caddy、Envoy、クラウドロードバランサーなどの TLS リバースプロキシの背後に配置してください。
+
+## Nginx で大容量ファイルをアップロードする
+
+Nginx の `client_max_body_size` の既定値は `1m` です。リクエスト本文が上限を超えると Nginx は HTTP 413 を返します。以下の例の `128m` は、複数の画像、フォームの各フィールド、multipart の区切りを含む本文全体の上限です。Responses API の画像入力の上限 512 MB より小さいため、想定するリクエストに合わせて調整してください。 [Nginx の本文サイズ制限](https://nginx.org/en/docs/http/ngx_http_core_module.html#client_max_body_size)
+
+`http` ブロックに以下の `map` を追加します。
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+```
+
+既存の TLS 用 `server` ブロックで、`/v1/` の設定を以下の内容と統合してください。
+
+```nginx
+location /v1/ {
+    client_max_body_size 128m;
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_request_buffering off;
+    proxy_buffering off;
+}
+```
+
+`proxy_pass` の末尾にスラッシュを付けず、転送先でも `/v1/` を保持します。HTTP/1.1 と `proxy_request_buffering off` によりアップロードを受信しながら転送し、`proxy_buffering off` により SSE を受信しながらクライアントに届けます。`nginx -t` が成功したら `nginx -s reload` で設定を反映してください。 [リクエストのバッファリング](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_request_buffering)・[レスポンスのバッファリング](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffering)
 
 ## 本番運用メモ
 

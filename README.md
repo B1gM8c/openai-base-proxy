@@ -227,6 +227,17 @@ curl --fail-with-body -sS http://127.0.0.1:3000/v1/audio/transcriptions \
   -F model=gpt-transcribe -F file=@recording.wav
 ```
 
+### Image upload limits
+
+The Rust proxy streams HTTP request bodies without setting a per-image or total upload size limit. The entry gateway and the upstream API can each enforce their own limits.
+
+| How you send the image | What counts toward the limit |
+| --- | --- |
+| Multipart files to `POST /v1/images/edits` | Up to **16 input images**. OpenAI specifies **under 50 MB per PNG, JPEG or WebP file** for the models listed through GPT Image 2.5. Its GPT Image 2.6 example uses the same endpoint, but the reference does not give a separate per-file byte limit for 2.6. [Multipart reference](https://developers.openai.com/api/reference/python/resources/images/methods/edit) · [Edit examples](https://developers.openai.com/api/reference/resources/images/methods/edit) |
+| Base64 in JSON to `POST /v1/images/edits` | Each `images[].image_url` allows **20,971,520 characters**, including the data URL prefix. That leaves room for **just under 15 MiB** of original image bytes. For a larger file, send multipart or upload it first and pass its `file_id`. [Edit API](https://developers.openai.com/api/reference/resources/images/methods/edit) |
+| Vision input over HTTP to `POST /v1/responses` | OpenAI lists **512 MB total payload** and **1,500 images per request**. Image dimensions, detail level and the model’s context window can impose a lower practical limit. [Vision input requirements](https://developers.openai.com/api/docs/guides/images-vision#image-input-requirements) |
+| Inline image in a WebSocket message | The proxy allows **64 MiB per frame and per complete message**, in either direction. A 48 MiB file already occupies 64 MiB in Base64 before the JSON envelope. Fragmented frames still share the complete-message limit. |
+
 ## WebSocket Examples
 
 If the proxy requires a token, add `-H "x-proxy-token: $PROXY_TOKEN"` to each command. Native browser WebSockets cannot set this header. Use your application backend for a token-protected handshake.
@@ -297,6 +308,35 @@ WantedBy=multi-user.target
 ```
 
 For public deployments, place the service behind a TLS reverse proxy such as Nginx, Caddy, Envoy, or a cloud load balancer.
+
+## Nginx configuration for large uploads
+
+Nginx defaults to `client_max_body_size 1m` and returns `413` when the request body exceeds the configured limit. The example allows **128 MiB for the whole request**, including all files and multipart overhead. Choose a value for the requests you intend to accept. For example, this setting rejects a 200 MB vision request before it reaches the Rust proxy. [Nginx request body limit](https://nginx.org/en/docs/http/ngx_http_core_module.html#client_max_body_size)
+
+Place this map in the `http` block so ordinary HTTP requests and WebSocket upgrades can share the same location.
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+```
+
+Add the following location to your existing TLS `server` block, or merge the directives into its existing `/v1/` location. Set the address to the Rust proxy as reachable from Nginx. Keep `proxy_pass` without a trailing slash to preserve the `/v1/` path.
+
+```nginx
+location /v1/ {
+    client_max_body_size 128m;
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_request_buffering off;
+    proxy_buffering off;
+}
+```
+
+HTTP/1.1 and `proxy_request_buffering off` let Nginx forward even chunked uploads as they arrive. The separate `proxy_buffering off` streams upstream responses such as SSE. Run `nginx -t` before reloading the configuration. [Nginx proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_request_buffering) · [WebSocket proxying](https://nginx.org/en/docs/http/websocket.html)
 
 ## Production Notes
 
